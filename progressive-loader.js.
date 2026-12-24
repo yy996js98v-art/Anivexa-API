@@ -4,7 +4,7 @@
  * Integrates with core/episode-strategy.js and smartcache.js without Express.
  */
 
-import { getAsync, setAsync, isFresh, episodeTTL, hasUsableEpisodes, dedupedRun } from './smartcache.js';
+import { getAsync, setAsync, isFresh, episodeTTL, hasUsableEpisodes, dedupedRun } from './core/smartcache.js';
 
 const PROVIDER_TIMEOUT_MS = Math.max(1500, parseInt(process.env.PROVIDER_TIMEOUT_MS || '8000', 10) || 8000);
 const MAX_CONCURRENCY = Math.max(1, parseInt(process.env.PROVIDER_MAX_CONCURRENCY || '6', 10) || 6);
