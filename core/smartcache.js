@@ -1,241 +1,165 @@
+/**
+ * smartcache.js (ESM)
+ * Preserves named exports (getAsync, setAsync, isFresh, episodeTTL) while adding
+ * non-overwrite protection for empty/failed payloads, configurable TTLs,
+ * stale-while-revalidate metadata, and in-flight deduplication.
+ */
 
-function readEnv(name) {
-  try {
-    return typeof process !== "undefined" ? process.env?.[name] : undefined;
-  } catch { return undefined; }
-}
+const DEFAULT_TTL_SEC = Math.max(30, parseInt(process.env.CACHE_TTL_SECONDS || process.env.DEFAULT_REDIS_TTL || '900', 10) || 900);
+const STALE_GRACE_SEC = Math.max(60, parseInt(process.env.CACHE_STALE_SECONDS || '3600', 10) || 3600);
+const CACHE_ENABLED = String(process.env.CACHE_ENABLED || '').toLowerCase() === 'true';
 
-function envBool(name, fallback) {
-  const raw = readEnv(name);
-  if (raw === undefined || raw === "") return fallback;
-  return ["true", "1", "yes", "on"].includes(String(raw).toLowerCase());
-}
+const memoryStore = new Map();
+const inFlightRequests = new Map();
 
-function envInt(name, fallback) {
-  const raw = readEnv(name);
-  const n = Number(raw);
-  return raw !== undefined && raw !== "" && Number.isFinite(n) && n > 0 ? n : fallback;
-}
+let redisClientPromise = null;
 
-
-export const _CACHE_ENABLED = envBool("CACHE_ENABLED", false);
-
-const IS_LOCAL_NODE = (() => {
-  try {
-    return (
-      typeof process !== "undefined" &&
-      typeof process.versions?.node === "string" &&
-      !process.env.VERCEL
-    );
-  } catch { return false; }
-})();
-
-const UPSTASH_REDIS_REST_URL = readEnv("UPSTASH_REDIS_REST_URL") ?? "";
-const UPSTASH_REDIS_REST_TOKEN = readEnv("UPSTASH_REDIS_REST_TOKEN") ?? "";
-const REDIS_ENABLED = Boolean(UPSTASH_REDIS_REST_URL && UPSTASH_REDIS_REST_TOKEN);
-
-
-
-const REDIS_TTL_MS = envInt("DEFAULT_REDIS_TTL", 900) * 1000;
-
-function encodeEntry(entry) {
-  return JSON.stringify(entry, (_, value) => value === Infinity ? "__Infinity__" : value);
-}
-
-function decodeEntry(raw) {
-  return JSON.parse(raw, (_, value) => value === "__Infinity__" ? Infinity : value);
-}
-
-async function redisCommand(command) {
-  if (!REDIS_ENABLED || typeof fetch !== "function") return null;
-  const res = await fetch(UPSTASH_REDIS_REST_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${UPSTASH_REDIS_REST_TOKEN}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(command),
-  }).catch(() => null);
-  if (!res?.ok) return null;
-  const json = await res.json().catch(() => null);
-  return json?.result ?? null;
-}
-
-async function redisWrite(key, entry) {
-  if (!REDIS_ENABLED) return;
-  const value = encodeEntry(entry);
-  const ttlMs = Number.isFinite(entry.ttl) && entry.ttl > 0 ? entry.ttl : REDIS_TTL_MS;
-  await redisCommand(["SET", key, value, "PX", Math.ceil(ttlMs)]);
-}
-
-let diskRead  = () => null;
-let diskWrite = () => {};
-let diskDel   = () => {};
-
-if (IS_LOCAL_NODE) {
-  const { readFileSync, mkdirSync, existsSync } = await import("node:fs");
-  const { writeFile, unlink }                   = await import("node:fs/promises");
-  const { join, dirname }                        = await import("node:path");
-  const { fileURLToPath }                        = await import("node:url");
-
-  const __dir    = dirname(fileURLToPath(import.meta.url));
-  const CACHE_DIR = join(__dir, ".cache");
-  try { mkdirSync(CACHE_DIR, { recursive: true }); } catch {}
-
-  const keyToPath = (key) =>
-    join(CACHE_DIR, key.replace(/[^a-zA-Z0-9_-]/g, "_") + ".json");
-
-  diskRead = (key) => {
-    try {
-      const p = keyToPath(key);
-      if (!existsSync(p)) return null;
-      return decodeEntry(readFileSync(p, "utf8"));
-    } catch { return null; }
-  };
-
-  diskWrite = (key, entry) => {
-    writeFile(keyToPath(key), encodeEntry(entry)).catch(() => {});
-  };
-
-  diskDel = (key) => {
-    unlink(keyToPath(key)).catch(() => {});
-  };
-}
-
-const MAX_MEM = 800;
-const mem     = new Map();
-
-function evict() {
-  if (mem.size <= MAX_MEM) return;
-  const drop = mem.size - MAX_MEM;
-  let   n    = 0;
-  for (const k of mem.keys()) {
-    if (n++ >= drop) break;
-    mem.delete(k);
+async function getRedisClient() {
+  if (!CACHE_ENABLED) return null;
+  if (!process.env.UPSTASH_REDIS_REST_URL || !process.env.UPSTASH_REDIS_REST_TOKEN) {
+    return null;
   }
+  if (!redisClientPromise) {
+    redisClientPromise = (async () => {
+      try {
+        const mod = await import('@upstash/redis');
+        return new mod.Redis({
+          url: process.env.UPSTASH_REDIS_REST_URL,
+          token: process.env.UPSTASH_REDIS_REST_TOKEN,
+        });
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return redisClientPromise;
 }
 
-export function get(key) {
-  if (!_CACHE_ENABLED) return null;
-  let e = mem.get(key);
-  if (e) return e;
+export function episodeTTL(statusOrMeta) {
+  const status = typeof statusOrMeta === 'string'
+    ? statusOrMeta.toUpperCase()
+    : String(statusOrMeta?.status || '').toUpperCase();
+  if (status === 'FINISHED') return 86400;      // 24h
+  if (status === 'RELEASING') return 900;        // 15m
+  if (status === 'NOT_YET_RELEASED') return 3600;// 1h
+  return DEFAULT_TTL_SEC;
+}
 
-  e = diskRead(key);
-  if (!e) return null;
+export function hasUsableEpisodes(value) {
+  if (!value) return false;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === 'object') {
+    if (Array.isArray(value.episodes) && value.episodes.length > 0) return true;
+    if (Array.isArray(value.sub) && value.sub.length > 0) return true;
+    if (Array.isArray(value.dub) && value.dub.length > 0) return true;
+    if (value.providers && typeof value.providers === 'object') {
+      return Object.values(value.providers).some((v) => hasUsableEpisodes(v));
+    }
+  }
+  return false;
+}
 
-  mem.set(key, e);
-  evict();
-  return e;
+export function isFresh(entry, now = Date.now()) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (typeof entry.expiresAt === 'number') return now < entry.expiresAt;
+  if (typeof entry.cachedAt === 'number' && typeof entry.ttlSec === 'number') {
+    return now < entry.cachedAt + entry.ttlSec * 1000;
+  }
+  return false;
+}
+
+export function isStaleUsable(entry, now = Date.now()) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (typeof entry.staleUntil === 'number') return now <= entry.staleUntil;
+  if (typeof entry.expiresAt === 'number') return now <= entry.expiresAt + STALE_GRACE_SEC * 1000;
+  return false;
 }
 
 export async function getAsync(key) {
-  if (!_CACHE_ENABLED) return null;
-  let e = get(key);
-  if (e) return e;
-
-  const raw = await redisCommand(["GET", key]);
-  if (!raw) return null;
-
-  try {
-    e = typeof raw === "string" ? decodeEntry(raw) : raw;
-    if (!isFresh(e)) {
-      await delAsync(key);
-      return null;
+  const now = Date.now();
+  const memEntry = memoryStore.get(key);
+  if (memEntry) {
+    if (isStaleUsable(memEntry, now)) {
+      return {
+        ...memEntry,
+        isFresh: isFresh(memEntry, now),
+        isStale: !isFresh(memEntry, now),
+      };
     }
-    mem.set(key, e);
-    evict();
-    diskWrite(key, e);
-    return e;
-  } catch {
-    return null;
+    memoryStore.delete(key);
   }
+
+  const redis = await getRedisClient();
+  if (redis) {
+    try {
+      const raw = await redis.get(key);
+      if (raw) {
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (parsed && isStaleUsable(parsed, now)) {
+          memoryStore.set(key, parsed);
+          return {
+            ...parsed,
+            isFresh: isFresh(parsed, now),
+            isStale: !isFresh(parsed, now),
+          };
+        }
+      }
+    } catch {
+      // Ignore transient Redis errors
+    }
+  }
+
+  return null;
 }
 
-function setLocal(key, data, ttlMs, refreshAfterMs) {
-  const now   = Date.now();
+export async function setAsync(key, value, ttlSec = DEFAULT_TTL_SEC, opts = {}) {
+  const allowEmpty = Boolean(opts?.allowEmpty);
+  const usable = hasUsableEpisodes(value);
+
+  // Never overwrite existing valid data with empty or failed results
+  if (!usable && !allowEmpty) {
+    const existing = await getAsync(key);
+    if (existing && hasUsableEpisodes(existing.value ?? existing.data)) {
+      return false;
+    }
+  }
+
+  const safeTtl = Math.max(10, Number(ttlSec) || DEFAULT_TTL_SEC);
+  const now = Date.now();
   const entry = {
-    data,
-    cachedAt:     now,
-    ttl:          ttlMs,
-    refreshAfter: refreshAfterMs ?? ttlMs,
-    expiresAt:    now + ttlMs,
+    value,
+    data: value,
+    cachedAt: now,
+    ttlSec: safeTtl,
+    expiresAt: now + safeTtl * 1000,
+    staleUntil: now + (safeTtl + STALE_GRACE_SEC) * 1000,
   };
-  mem.delete(key);
-  mem.set(key, entry);
-  evict();
-  diskWrite(key, entry);
-  return entry;
-}
 
-export function set(key, data, ttlMs, refreshAfterMs) {
-  if (!_CACHE_ENABLED) return { data, cachedAt: Date.now(), ttl: ttlMs, refreshAfter: refreshAfterMs ?? ttlMs, expiresAt: Date.now() + ttlMs };
-  const entry = setLocal(key, data, ttlMs, refreshAfterMs);
-  redisWrite(key, entry).catch(() => {});
-  return entry;
-}
+  memoryStore.set(key, entry);
 
-export async function setAsync(key, data, ttlMs, refreshAfterMs) {
-  if (!_CACHE_ENABLED) return { data, cachedAt: Date.now(), ttl: ttlMs, refreshAfter: refreshAfterMs ?? ttlMs, expiresAt: Date.now() + ttlMs };
-  const entry = setLocal(key, data, ttlMs, refreshAfterMs);
-  await redisWrite(key, entry);
-  return entry;
-}
-
-export function isFresh(entry) {
-  return entry !== null && entry !== undefined && Date.now() < entry.expiresAt;
-}
-
-export function needsRefresh(entry) {
-  return !entry || Date.now() - entry.cachedAt > entry.refreshAfter;
-}
-
-function delLocal(key) {
-  mem.delete(key);
-  diskDel(key);
-}
-
-export function del(key) {
-  delLocal(key);
-  redisCommand(["DEL", key]).catch(() => {});
-}
-
-export async function delAsync(key) {
-  delLocal(key);
-  await redisCommand(["DEL", key]);
-}
-
-export function delByPrefix(prefix) {
-  for (const k of [...mem.keys()]) {
-    if (k.startsWith(prefix)) mem.delete(k);
+  const redis = await getRedisClient();
+  if (redis) {
+    try {
+      await redis.set(key, JSON.stringify(entry), { ex: safeTtl + STALE_GRACE_SEC });
+    } catch {
+      // Ignore transient Redis errors
+    }
   }
+
+  return true;
 }
 
-export async function delByPrefixAsync(prefix) {
-  delByPrefix(prefix);
-  const keys = await redisCommand(["KEYS", `${prefix}*`]);
-  if (Array.isArray(keys) && keys.length) {
-    await redisCommand(["DEL", ...keys]);
+export async function dedupedRun(dedupKey, fn) {
+  if (inFlightRequests.has(dedupKey)) {
+    return inFlightRequests.get(dedupKey);
   }
+  const promise = Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      if (inFlightRequests.get(dedupKey) === promise) {
+        inFlightRequests.delete(dedupKey);
+      }
+    });
+  inFlightRequests.set(dedupKey, promise);
+  return promise;
 }
-
-const MIN  = 60_000;
-const HOUR = 60 * MIN;
-const DAY  = 24 * HOUR;
-
-export function episodeTTL(status) {
-  switch (status) {
-    case "FINISHED":         return [7 * DAY,   Infinity];
-    case "RELEASING":        return [2 * HOUR,  15 * MIN];
-    case "HIATUS":           return [6 * HOUR,  60 * MIN];
-    case "NOT_YET_RELEASED": return [30 * MIN,  15 * MIN];
-    default:                 return [HOUR,       15 * MIN];
-  }
-}
-
-export function mapTTL(status) {
-  return status === "FINISHED" ? 30 * DAY : 12 * HOUR;
-}
-
-export const WATCH_TTL         = 3 * HOUR;
-export const SHOW_IDENTITY_TTL = 24 * HOUR;
-export const THIRTY_DAYS       = 30 * DAY;
