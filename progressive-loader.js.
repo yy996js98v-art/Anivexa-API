@@ -1,0 +1,301 @@
+/**
+ * progressive-loader.js (ESM)
+ * Native Fetch API + Web Streams SSE generator for Anivexa-API.
+ * Integrates with core/episode-strategy.js and smartcache.js without Express.
+ */
+
+import { getAsync, setAsync, isFresh, episodeTTL, hasUsableEpisodes, dedupedRun } from './smartcache.js';
+
+const PROVIDER_TIMEOUT_MS = Math.max(1500, parseInt(process.env.PROVIDER_TIMEOUT_MS || '8000', 10) || 8000);
+const MAX_CONCURRENCY = Math.max(1, parseInt(process.env.PROVIDER_MAX_CONCURRENCY || '6', 10) || 6);
+const FAILURE_THRESHOLD = Math.max(1, parseInt(process.env.PROVIDER_FAILURE_THRESHOLD || '3', 10) || 3);
+const COOLDOWN_MS = Math.max(5000, parseInt(process.env.PROVIDER_COOLDOWN_MS || '60000', 10) || 60000);
+
+class ProviderHealthManager {
+  constructor() {
+    this.states = new Map();
+  }
+
+  _entry(provider) {
+    if (!this.states.has(provider)) {
+      this.states.set(provider, { consecutiveFailures: 0, openUntil: 0 });
+    }
+    return this.states.get(provider);
+  }
+
+  canRun(provider) {
+    const entry = this._entry(provider);
+    if (entry.openUntil > Date.now()) {
+      return false;
+    }
+    if (entry.openUntil > 0 && entry.openUntil <= Date.now()) {
+      // Half-open recovery probe
+      entry.openUntil = 0;
+    }
+    return true;
+  }
+
+  onSuccess(provider) {
+    this.states.set(provider, { consecutiveFailures: 0, openUntil: 0 });
+  }
+
+  onFailure(provider) {
+    const entry = this._entry(provider);
+    entry.consecutiveFailures += 1;
+    if (entry.consecutiveFailures >= FAILURE_THRESHOLD) {
+      entry.openUntil = Date.now() + COOLDOWN_MS;
+    }
+  }
+}
+
+const healthManager = new ProviderHealthManager();
+
+function formatSseEvent(eventName, payload) {
+  return `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+}
+
+function runWithTimeout(taskFn, timeoutMs, externalSignal) {
+  return new Promise((resolve, reject) => {
+    const controller = new AbortController();
+    let settled = false;
+
+    const onExternalAbort = () => {
+      controller.abort();
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error('Client disconnected'));
+      }
+    };
+
+    if (externalSignal) {
+      if (externalSignal.aborted) return onExternalAbort();
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      controller.abort();
+      if (!settled) {
+        settled = true;
+        if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+        reject(new Error(`Provider timed out after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
+
+    Promise.resolve()
+      .then(() => taskFn(controller.signal))
+      .then((res) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+          resolve(res);
+        }
+      })
+      .catch((err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+          reject(err);
+        }
+      });
+  });
+}
+
+/**
+ * Resolves the list of provider names and a single-provider runner using core/episode-strategy.js.
+ */
+async function resolveStrategyInterface(episodeStrategy) {
+  if (!episodeStrategy || typeof episodeStrategy !== 'object') {
+    throw new Error('core/episode-strategy.js module is missing or invalid');
+  }
+
+  const listFn =
+    typeof episodeStrategy.getProviderNames === 'function'
+      ? episodeStrategy.getProviderNames.bind(episodeStrategy)
+      : typeof episodeStrategy.listProviders === 'function'
+        ? episodeStrategy.listProviders.bind(episodeStrategy)
+        : () => Object.keys(episodeStrategy.providers || {});
+
+  const fetchSingleFn =
+    typeof episodeStrategy.fetchProviderEpisodes === 'function'
+      ? episodeStrategy.fetchProviderEpisodes.bind(episodeStrategy)
+      : typeof episodeStrategy.getEpisodesForProvider === 'function'
+        ? episodeStrategy.getEpisodesForProvider.bind(episodeStrategy)
+        : typeof episodeStrategy.fetchFromProvider === 'function'
+          ? episodeStrategy.fetchFromProvider.bind(episodeStrategy)
+          : null;
+
+  if (!fetchSingleFn) {
+    throw new Error('No single-provider episode fetcher found on core/episode-strategy.js');
+  }
+
+  const providers = await listFn();
+  return {
+    providers: Array.isArray(providers) ? providers : Object.keys(providers || {}),
+    fetchSingleFn,
+  };
+}
+
+/**
+ * Creates a Fetch API SSE Response streaming episode results as each provider completes.
+ * Only aborts provider tasks when the client/response stream actually closes (signal abort),
+ * never when the incoming request object merely finishes reading headers/body.
+ */
+export async function createProgressiveEpisodesResponse({
+  anilistId,
+  requestedProviders = [],
+  episodeStrategy,
+  clientSignal,
+  corsHeaders = {},
+}) {
+  const { providers: allProviders, fetchSingleFn } = await resolveStrategyInterface(episodeStrategy);
+  const selectedProviders = requestedProviders.length
+    ? requestedProviders.filter((p) => allProviders.includes(p))
+    : allProviders;
+
+  const encoder = new TextEncoder();
+  let closed = false;
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      const enqueue = (event, data) => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(formatSseEvent(event, data)));
+        } catch {
+          closed = true;
+        }
+      };
+
+      const onClose = () => {
+        closed = true;
+      };
+
+      if (clientSignal) {
+        if (clientSignal.aborted) {
+          closed = true;
+          try { controller.close(); } catch {}
+          return;
+        }
+        clientSignal.addEventListener('abort', onClose, { once: true });
+      }
+
+      enqueue('init', {
+        anilistId,
+        total: selectedProviders.length,
+        providers: selectedProviders,
+      });
+
+      let cursor = 0;
+
+      const worker = async () => {
+        while (!closed && cursor < selectedProviders.length) {
+          const provider = selectedProviders[cursor++];
+          if (closed) break;
+
+          if (!healthManager.canRun(provider)) {
+            enqueue('provider-error', {
+              provider,
+              error: 'Provider temporarily skipped due to repeated failures',
+            });
+            continue;
+          }
+
+          enqueue('provider-started', { provider });
+
+          const cacheKey = `yugen:ep:v1:${anilistId}:${provider}`;
+          const ttl = episodeTTL('RELEASING');
+
+          try {
+            const cached = await getAsync(cacheKey);
+            if (cached && hasUsableEpisodes(cached.value) && isFresh(cached)) {
+              healthManager.onSuccess(provider);
+              enqueue('provider-success', {
+                provider,
+                episodes: cached.value,
+                cached: true,
+              });
+              continue;
+            }
+
+            // If stale usable cache exists, emit it immediately and refresh in background
+            const emittedStale = Boolean(cached && hasUsableEpisodes(cached.value) && cached.isStale);
+            if (emittedStale) {
+              healthManager.onSuccess(provider);
+              enqueue('provider-success', {
+                provider,
+                episodes: cached.value,
+                cached: true,
+                stale: true,
+              });
+            }
+
+            const freshEpisodes = await dedupedRun(cacheKey, () =>
+              runWithTimeout(
+                (taskSignal) => fetchSingleFn(provider, anilistId, { signal: taskSignal }),
+                PROVIDER_TIMEOUT_MS,
+                clientSignal
+              )
+            );
+
+            if (!hasUsableEpisodes(freshEpisodes)) {
+              throw new Error('Provider returned no playable episodes');
+            }
+
+            await setAsync(cacheKey, freshEpisodes, ttl);
+            healthManager.onSuccess(provider);
+
+            if (!emittedStale) {
+              enqueue('provider-success', {
+                provider,
+                episodes: freshEpisodes,
+                cached: false,
+              });
+            }
+          } catch (err) {
+            if (closed || clientSignal?.aborted) break;
+            healthManager.onFailure(provider);
+            enqueue('provider-error', {
+              provider,
+              error: err?.message || 'Provider request failed',
+            });
+          }
+        }
+      };
+
+      const workerCount = Math.min(MAX_CONCURRENCY, Math.max(1, selectedProviders.length));
+      const workers = Array.from({ length: workerCount }, () => worker());
+      await Promise.allSettled(workers);
+
+      if (clientSignal) {
+        clientSignal.removeEventListener('abort', onClose);
+      }
+
+      if (!closed) {
+        enqueue('complete', {
+          anilistId,
+          total: selectedProviders.length,
+        });
+        try {
+          controller.close();
+        } catch {}
+      }
+    },
+    cancel() {
+      closed = true;
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      ...corsHeaders,
+    },
+  });
+}
