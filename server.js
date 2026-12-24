@@ -1,117 +1,166 @@
-import "dotenv/config";
-import http from "node:http";
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
-import worker from "./index.js";
-import { compress, applyCompression } from "./core/compress.js";
-import { installGlobalProxy } from "./core/proxy.js";
-import { applyCors, handlePreflight } from "./core/cors.js";
+/**
+ * server.js (ESM)
+ * Native Node.js HTTP server for Anivexa-API.
+ * Forwards streaming Fetch Responses (including SSE text/event-stream) directly
+ * without buffering via response.arrayBuffer(), and tracks response close/aborted
+ * events for clean SSE cancellation.
+ */
 
-const PORT  = Number(process.env.PORT) || 4000;
-const BASE  = process.env.BASE_PATH ?? "";
-const API_VERSION = "2.3";
-const __dir = dirname(fileURLToPath(import.meta.url));
+import http from 'node:http';
+import { Readable } from 'node:stream';
+import { handleRequest } from './index.js';
 
-const STATIC = {
-  "/":           { file: "docs/landing.html", mime: "text/html" },
-  "/docs":       { file: "docs/index.html",   mime: "text/html" },
-  "/style.css":  { file: "docs/style.css",    mime: "text/css"  },
-  "/logo.svg":   { file: "docs/logo.svg",     mime: "image/svg+xml" },
-};
+const PORT = parseInt(process.env.PORT || '4000', 10) || 4000;
+const CORS_ENABLED = String(process.env.CORS_ENABLED ?? 'true').toLowerCase() !== 'false';
+const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
 
-async function serveStatic(req, res, entry) {
-  try {
-    const text = readFileSync(join(__dir, entry.file), "utf8").replaceAll("{{API_VERSION}}", API_VERSION);
-    const contentType = entry.mime + "; charset=utf-8";
-    const out = await compress({
-      acceptEncoding: req.headers["accept-encoding"],
-      method: req.method,
-      status: 200,
-      contentType,
-      body: Buffer.from(text, "utf8"),
-    });
-    res.setHeader("Content-Type", contentType);
-    res.setHeader("Cache-Control", "no-cache");
-    applyCompression(res, out);
-    res.writeHead(200);
-    res.end(out.body);
-  } catch {
-    if (res.headersSent) return res.end();
-    res.writeHead(404);
-    res.end("Not found");
+function resolveCorsHeaders(reqOrigin) {
+  if (!CORS_ENABLED) return {};
+  if (CORS_ORIGIN === '*') {
+    return {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept',
+    };
   }
+  const allowed = CORS_ORIGIN.split(',').map((s) => s.trim()).filter(Boolean);
+  if (reqOrigin && allowed.includes(reqOrigin)) {
+    return {
+      'Access-Control-Allow-Origin': reqOrigin,
+      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept',
+      Vary: 'Origin',
+    };
+  }
+  return {};
 }
 
-async function nodeToRequest(req) {
-  const host     = req.headers["host"] ?? `localhost:${PORT}`;
-  const stripped = BASE && req.url.startsWith(BASE) ? req.url.slice(BASE.length) || "/" : req.url;
-  const url      = `http://${host}${stripped}`;
+function toFetchRequest(req, port) {
+  const host = req.headers.host || `localhost:${port}`;
+  const proto = req.headers['x-forwarded-proto'] || 'http';
+  const url = new URL(req.url || '/', `${proto}://${host}`);
+  const headers = new Headers();
 
-  const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
-  const body = chunks.length ? Buffer.concat(chunks) : null;
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (value === undefined) continue;
+    if (Array.isArray(value)) {
+      for (const item of value) headers.append(key, item);
+    } else {
+      headers.set(key, value);
+    }
+  }
 
-  return new Request(url, {
-    method:  req.method,
-    headers: req.headers,
-    body:    body?.length ? body : undefined,
-    duplex:  "half",
+  const method = req.method || 'GET';
+  const hasBody = method !== 'GET' && method !== 'HEAD';
+
+  return new Request(url.toString(), {
+    method,
+    headers,
+    body: hasBody ? req : undefined,
+    duplex: hasBody ? 'half' : undefined,
   });
 }
 
-const server = http.createServer(async (req, res) => {
-  console.log(`→ ${req.method} ${req.url}`);
+function attachClientDisconnectSignal(res) {
+  const controller = new AbortController();
+  const onClose = () => {
+    // Only abort if the response stream closed prematurely before finishing
+    if (!res.writableFinished) {
+      controller.abort(new Error('Client response stream closed'));
+    }
+  };
+  res.on('close', onClose);
+  res.on('error', onClose);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      res.off('close', onClose);
+      res.off('error', onClose);
+    },
+  };
+}
 
-  applyCors(req, res);
-  if (handlePreflight(req, res)) return;
+async function writeFetchResponse(fetchRes, res, extraCorsHeaders, disconnectCleanup) {
+  const status = fetchRes.status || 200;
+  const headersObj = {};
 
-  const pathname = req.url.split("?")[0];
-  const staticEntry = STATIC[pathname];
+  fetchRes.headers.forEach((value, key) => {
+    headersObj[key] = value;
+  });
 
-  if (req.method === "GET" && staticEntry) {
-    return serveStatic(req, res, staticEntry);
+  for (const [k, v] of Object.entries(extraCorsHeaders)) {
+    if (!headersObj[k] && !headersObj[k.toLowerCase()]) {
+      headersObj[k] = v;
+    }
   }
 
-  try {
-    const request  = await nodeToRequest(req);
-    const response = await worker.fetch(request, { API_VERSION });
+  const contentType = String(headersObj['content-type'] || '').toLowerCase();
+  const isSse = contentType.includes('text/event-stream');
 
-    const buf = Buffer.from(await response.arrayBuffer());
-    const out = await compress({
-      acceptEncoding: req.headers["accept-encoding"],
-      method: req.method,
-      status: response.status,
-      contentType: response.headers.get("content-type"),
-      contentEncoding: response.headers.get("content-encoding"),
-      body: buf,
-    });
+  if (isSse) {
+    headersObj['cache-control'] = 'no-cache, no-transform';
+    headersObj['connection'] = 'keep-alive';
+    headersObj['x-accel-buffering'] = 'no';
+  }
 
-    res.statusCode = response.status;
-    for (const [k, v] of response.headers) {
-      if (out.encoding && k === "content-length") continue;
-      res.setHeader(k, v);
+  res.writeHead(status, headersObj);
+
+  if (!fetchRes.body) {
+    disconnectCleanup();
+    res.end();
+    return;
+  }
+
+  // Stream directly from Web ReadableStream to Node Writable without arrayBuffer() buffering
+  const nodeStream = Readable.fromWeb(fetchRes.body);
+
+  nodeStream.on('error', (err) => {
+    disconnectCleanup();
+    if (!res.writableEnded) {
+      res.destroy(err);
     }
-    applyCors(req, res);
-    applyCompression(res, out);
-    res.end(out.body);
+  });
+
+  res.on('close', () => {
+    if (!res.writableFinished) {
+      nodeStream.destroy();
+    }
+    disconnectCleanup();
+  });
+
+  res.on('finish', () => {
+    disconnectCleanup();
+  });
+
+  nodeStream.pipe(res);
+}
+
+const server = http.createServer(async (req, res) => {
+  const corsHeaders = resolveCorsHeaders(req.headers.origin);
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, corsHeaders);
+    res.end();
+    return;
+  }
+
+  const { signal, cleanup } = attachClientDisconnectSignal(res);
+
+  try {
+    const fetchReq = toFetchRequest(req, PORT);
+    const fetchRes = await handleRequest(fetchReq, { clientSignal: signal });
+    await writeFetchResponse(fetchRes, res, corsHeaders, cleanup);
   } catch (err) {
-    console.error("Unhandled error:", err);
-    res.statusCode = 500;
-    applyCors(req, res);
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: err.message }));
+    cleanup();
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'application/json', ...corsHeaders });
+      res.end(JSON.stringify({ error: err?.message || 'Internal Server Error' }));
+    } else if (!res.writableEnded) {
+      res.end();
+    }
   }
 });
 
-try {
-  await installGlobalProxy();
-} catch (err) {
-
-  console.error(`Proxy setup failed: ${err.message}`);
-  process.exit(1);
-}
-
 server.listen(PORT, () => {
-  console.log(`Anivexa dev server → http://localhost:${PORT}`);
+  console.log(`[YŪGEN / Anivexa-API] Native streaming server listening on port ${PORT}`);
 });
